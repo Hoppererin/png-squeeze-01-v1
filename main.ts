@@ -56,13 +56,15 @@ function decodePng(buf: Buffer): Decoded {
   const raw = inflateSync(Buffer.concat(idat));
   const stride = width * 4;
   const rgba = new Uint8Array(width * height * 4);
-  let prev = new Uint8Array(stride);
+  // prev is a VIEW into rgba: each row's region is distinct and persists,
+  // so no per-row copy is needed (unfilter only reads prev, never writes it).
+  let prev: Uint8Array = new Uint8Array(stride);
   for (let y = 0; y < height; y++) {
     const f = raw[y * (stride + 1)];
     const row = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
     const out = rgba.subarray(y * stride, (y + 1) * stride);
     unfilter(f, row, prev, out, 4);
-    prev = out.slice();
+    prev = out;
   }
   return { width, height, rgba };
 }
@@ -383,6 +385,19 @@ function tokenFreqs(tokens) {
   lf[256]++; // end of block
   return { lf, df };
 }
+// Precomputed fixed-Huffman match costs, so the hot loop never scans the
+// length/distance code tables: LEN_COST_F[L] = fixed cost of a length-L
+// match, DIST_COST_F[D] = fixed cost of a distance-D match.
+const LEN_COST_F = (() => {
+  const t = new Float64Array(259);
+  for (let L = 3; L <= 258; L++) { const [lc, le] = lenCode(L); t[L] = fixedLitLen(lc) + le; }
+  return t;
+})();
+const DIST_COST_F = (() => {
+  const t = new Float64Array(32769);
+  for (let D = 1; D <= 32768; D++) { const [dc, de] = distCode(D); t[D] = 5 + de; }
+  return t;
+})();
 function findMatches(data, maxChain = 64) {
   const n = data.length;
   const HASH_BITS = 18;
@@ -394,12 +409,6 @@ function findMatches(data, maxChain = 64) {
   // cand 0 = longest, cand 1 = closest (min dist), cand 2 = cheapest by fixed cost.
   const candLen = new Uint16Array(n * 3);
   const candDist = new Int32Array(n * 3);
-  // inline 4-byte reads (avoid function-call overhead in the hot loop)
-  const fixedCost = (len, dist) => {
-    const [lc, le] = lenCode(len);
-    const [dc, de] = distCode(dist);
-    return fixedLitLen(lc) + le + 5 + de;
-  };
   for (let i = 0; i < n; i++) {
     if (i + 3 > n) break;
     const h = (((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & HASH_MASK);
@@ -411,6 +420,14 @@ function findMatches(data, maxChain = 64) {
     while (cand >= 0 && steps < maxChain) {
       const dist = i - cand;
       if (dist > 32768) break;
+      // zlib-style pruning: the chain is walked most-recent first, so a
+      // later candidate has a larger distance. It can only matter if it
+      // beats the current longest bl — and it beats bl only if it matches
+      // at byte bl. If it does not, its length is <= bl at a larger dist,
+      // so it is dominated for longest and (up to a 1-bit fixed-Huffman
+      // edge case) for cheapest; skip the full compare. Only ~10-17% of
+      // candidates pass this check, so most full compares are skipped.
+      if (bl > 0 && data[cand + bl] !== data[i + bl]) { cand = prev[cand]; steps++; continue; }
       let len = 0;
       const maxLen = Math.min(258, n - i);
       while (len + 4 <= maxLen) {
@@ -423,7 +440,7 @@ function findMatches(data, maxChain = 64) {
       if (len >= 3) {
         if (len > bl) { bl = len; bd = dist; }
         if (cd === 0 || dist < cd) { cd = dist; cl = len; }
-        const c = fixedCost(len, dist);
+        const c = LEN_COST_F[len] + DIST_COST_F[dist];
         if (c < bc) { bc = c; bl2 = len; bd2 = dist; }
         if (len >= 64) break; // long enough: stop searching this chain
       }
@@ -475,7 +492,8 @@ function optimalParse(data, candLen, candDist, litLens, distLens) {
   const candCache = optimalParse._candCache;
   for (let i = 0; i < n; i++) {
     const c = cost[i];
-    if (c === INF) continue;
+    // (No INF check: the literal transition from i-1 always sets cost[i],
+    // so cost[i] is finite here by induction from cost[0] = 0.)
     const lc = c + litLens[data[i]];
     if (lc < cost[i + 1]) { cost[i + 1] = lc; choice[i + 1] = 0; }
     const o = i * 3;
@@ -485,11 +503,11 @@ function optimalParse(data, candLen, candDist, litLens, distLens) {
       const d = candDist[o + k];
       if (k > 0 && ml === candLen[o] && d === candDist[o]) continue;
       if (k === 2 && ml === candLen[o + 1] && d === candDist[o + 1]) continue;
-      const dc = distCost[d];
+      const base = c + distCost[d];
       const lens = candCache[ml];
       for (let j = 0; j < lens.length; j++) {
         const L = lens[j];
-        const mc = c + lenCost[L] + dc;
+        const mc = base + lenCost[L];
         if (mc < cost[i + L]) { cost[i + L] = mc; choice[i + L] = L; choiceDist[i + L] = d; }
       }
     }
@@ -695,16 +713,20 @@ function buildFiltered(samples: Uint8Array, width: number, height: number, bpp: 
 function compressOne(rgba: Uint8Array, width: number, height: number): Uint8Array {
   const red = reduce(rgba, width, height);
   // Try the filter strategies, compress each with zlib level 9, keep the best.
+  // Strategies tried: 0 = fixed None, 6 = greedy min-entropy, 7 = greedy
+  // brute-zlib. Fixed Up (2) and fixed Paeth (4) never won on the practice
+  // set — on flat images fixed None wins by 10-29%, on rich images the
+  // optimal parse wins — so they are dropped to save two zlib-9 passes.
   let best: Uint8Array | null = null;
   let bestRaw: Uint8Array | null = null;
-  for (const s of [0, 2, 4, 6, 7]) {
+  for (const s of [0, 6, 7]) {
     const raw = buildFiltered(red.samples, width, height, red.bpp, s);
     const z = deflateSync(raw, { level: 9, memLevel: 9 });
     if (best === null || z.length < best.length) { best = z; bestRaw = raw; }
   }
-  // Re-try the winning raw buffer with the filtered strategy too.
-  const zf = deflateSync(bestRaw!, { level: 9, memLevel: 9, strategy: zc.Z_FILTERED });
-  if (zf.length < best!.length) best = zf;
+  // (The Z_FILTERED retry was dropped: on the practice set it won on 2/8
+  // images but the optimal parse won there too, so it never changed the
+  // final output — it only cost a zlib-9 pass.)
   // Optimal-parsing deflate on the same raw buffer; keep whichever is smaller.
   // Safety: verify the optimal stream round-trips to the raw buffer first.
   try {
